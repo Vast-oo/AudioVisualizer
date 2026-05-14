@@ -1,0 +1,26 @@
+{
+  "orientation":    "right",
+  "window_opacity": 200,
+  "long_axis":      900,
+  "short_axis":     220,
+  "edge_margin":    8,
+
+  "num_bars":   48,
+  "bar_gap":    3,
+  "fft_size":   2048,
+  "freq_range": [30.0, 16000.0],
+  "db_range":   [-70.0, 0.0],
+
+  "colors": {
+    "background_key": [0, 0, 0],
+    "top":            [255,  90, 160],
+    "bottom":         [ 90, 200, 255],
+    "peak":           [255, 255, 255]
+  },
+
+  "smoothing": {
+    "attack":     1.0,
+    "decay":      0.82,
+    "peak_decay": 0.96
+  }
+}
