@@ -3,7 +3,7 @@ Windows system-audio spectrum visualizer.
 - Captures speaker output via WASAPI loopback (pyaudiowpatch)
 - FFT -> log-spaced frequency bars
 - Borderless, topmost, color-keyed transparent pygame window
-- Drag with left mouse, ESC to quit
+- System-tray menu toggles click-through mode or exits the app
 """
 
 import os
@@ -15,6 +15,8 @@ import threading
 import numpy as np
 import pygame
 import pyaudiowpatch as pyaudio
+import pystray
+from PIL import Image, ImageDraw
 
 
 # ---------- config loading ----------
@@ -30,6 +32,7 @@ def _config_path():
 def _load_config():
     defaults = {
         "orientation":    "right",
+        "click_through":  True,
         "window_opacity": 200,
         "long_axis":      900,
         "short_axis":     220,
@@ -66,6 +69,31 @@ def _load_config():
         else:
             merged[k] = v
     return merged
+
+
+def _save_click_through(enabled):
+    """Persist the tray toggle without changing other user settings."""
+    path = _config_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            user = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        user = {}
+
+    user["click_through"] = bool(enabled)
+    temp_path = path + ".tmp"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            json.dump(user, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(temp_path, path)
+        return True
+    except OSError:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+        return False
 
 
 _CFG = _load_config()
@@ -106,6 +134,7 @@ F_LOW, F_HIGH  = _CFG["freq_range"]
 # Orientation — which screen edge to dock to. Bars grow AWAY from that edge.
 #   "bottom" | "top" | "right" | "left"
 ORIENTATION    = _CFG["orientation"]
+CLICK_THROUGH  = bool(_CFG["click_through"])
 
 # Logical dimensions, as if oriented at the bottom (bars stand up from a baseline).
 # For "right" / "left" the actual window swaps these (becomes tall and narrow).
@@ -181,15 +210,18 @@ class LoopbackCapture:
         self.pa.terminate()
 
 
-# ---------- Windows: layered topmost + drag-anywhere ----------
+# ---------- Windows: layered topmost + optional input pass-through ----------
 GWL_EXSTYLE       = -20
 WS_EX_LAYERED     = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_NOACTIVATE  = 0x08000000
 LWA_COLORKEY      = 0x00000001
 LWA_ALPHA         = 0x00000002
 HWND_TOPMOST      = -1
 SWP_NOSIZE        = 0x0001
 SWP_NOMOVE        = 0x0002
 SWP_NOACTIVATE    = 0x0010
+SWP_FRAMECHANGED  = 0x0020
 SWP_SHOWWINDOW    = 0x0040
 SPI_GETWORKAREA   = 0x0030
 
@@ -214,11 +246,29 @@ def initial_position():
     return left, top
 
 
-def apply_window_styles(colorkey_rgb, opacity):
+def set_window_click_through(hwnd, enabled):
+    """Enable or disable mouse pass-through on an existing window."""
+    ex = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    if enabled:
+        ex |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+    else:
+        ex &= ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
+    _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex)
+    _user32.SetWindowPos(
+        hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    )
+
+
+def apply_window_styles(colorkey_rgb, opacity, click_through):
     hwnd = pygame.display.get_wm_info()["window"]
 
     ex = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-    _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED)
+    ex |= WS_EX_LAYERED
+    _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex)
+    # A layered window with WS_EX_TRANSPARENT passes mouse input to the
+    # window underneath it. WS_EX_NOACTIVATE keeps it from taking focus.
+    set_window_click_through(hwnd, click_through)
 
     r, g, b = colorkey_rgb
     cref = (b << 16) | (g << 8) | r  # COLORREF = 0x00BBGGRR
@@ -249,6 +299,79 @@ def start_window_drag():
     user32.SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)
 
 
+# ---------- system tray ----------
+class TrayController:
+    def __init__(self, toggle_event_type, click_through):
+        self.toggle_event_type = toggle_event_type
+        self._click_through = click_through
+        self._lock = threading.Lock()
+        self.icon = pystray.Icon(
+            "AudioVisualizer",
+            self._make_icon(),
+            "Audio Visualizer",
+            menu=pystray.Menu(
+                pystray.MenuItem(
+                    "鼠标穿透（不阻挡操作）",
+                    self._request_toggle,
+                    checked=lambda item: self.click_through,
+                ),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("退出", self._request_quit),
+            ),
+        )
+
+    @staticmethod
+    def _make_icon():
+        image = Image.new("RGBA", (64, 64), (20, 24, 36, 255))
+        draw = ImageDraw.Draw(image)
+        colors = (
+            (90, 200, 255, 255),
+            (150, 145, 225, 255),
+            (255, 90, 160, 255),
+        )
+        heights = (22, 42, 30, 50, 36)
+        for i, height in enumerate(heights):
+            x = 8 + i * 10
+            draw.rounded_rectangle(
+                (x, 57 - height, x + 6, 57),
+                radius=3,
+                fill=colors[min(i * len(colors) // len(heights), 2)],
+            )
+        return image
+
+    @property
+    def click_through(self):
+        with self._lock:
+            return self._click_through
+
+    def _post_event(self, event_type):
+        try:
+            pygame.event.post(pygame.event.Event(event_type))
+        except pygame.error:
+            pass
+
+    def _request_toggle(self, icon, item):
+        self._post_event(self.toggle_event_type)
+
+    def _request_quit(self, icon, item):
+        self._post_event(pygame.QUIT)
+
+    def set_click_through(self, enabled):
+        with self._lock:
+            self._click_through = enabled
+        self.icon.update_menu()
+
+    def start(self):
+        threading.Thread(
+            target=self.icon.run,
+            name="audio-visualizer-tray",
+            daemon=True,
+        ).start()
+
+    def stop(self):
+        self.icon.stop()
+
+
 # ---------- spectrum helpers ----------
 def make_bin_indices(rate):
     edges = np.geomspace(F_LOW, min(F_HIGH, rate / 2), NUM_BARS + 1)
@@ -274,7 +397,10 @@ def main():
     pygame.init()
     pygame.display.set_caption("Audio Visualizer")
     screen = pygame.display.set_mode((WIDTH, HEIGHT), pygame.NOFRAME)
-    hwnd = apply_window_styles(BG_COLORKEY, WINDOW_OPACITY)
+    hwnd = apply_window_styles(BG_COLORKEY, WINDOW_OPACITY, CLICK_THROUGH)
+    toggle_event_type = pygame.event.custom_type()
+    tray = TrayController(toggle_event_type, CLICK_THROUGH)
+    tray.start()
     clock = pygame.time.Clock()
 
     bar_vals  = np.zeros(NUM_BARS, dtype=np.float32)
@@ -286,14 +412,21 @@ def main():
     bar_w = (LONG_AXIS - BAR_GAP * (NUM_BARS + 1)) / NUM_BARS
     rotate_deg = {"bottom": 0, "right": 90, "top": 180, "left": 270}[ORIENTATION]
 
+    click_through = CLICK_THROUGH
     running = True
     while running:
         for e in pygame.event.get():
             if e.type == pygame.QUIT:
                 running = False
+            elif e.type == toggle_event_type:
+                click_through = not click_through
+                set_window_click_through(hwnd, click_through)
+                tray.set_click_through(click_through)
+                _save_click_through(click_through)
             elif e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE:
                 running = False
-            elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
+            elif (not click_through and
+                  e.type == pygame.MOUSEBUTTONDOWN and e.button == 1):
                 start_window_drag()
 
         # FFT
@@ -347,6 +480,7 @@ def main():
         # apps quietly resetting Z-order on focus changes, alt-tab, etc.
         reassert_topmost(hwnd)
 
+    tray.stop()
     cap.stop()
     pygame.quit()
 

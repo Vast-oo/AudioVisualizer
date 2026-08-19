@@ -1,5 +1,6 @@
 {
   "orientation":    "right",
+  "click_through":  true,
   "window_opacity": 200,
   "long_axis":      900,
   "short_axis":     220,
