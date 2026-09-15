@@ -4,6 +4,7 @@ Windows system-audio spectrum visualizer.
 - FFT -> log-spaced frequency bars
 - Borderless, topmost, color-keyed transparent pygame window
 - System-tray menu toggles click-through mode or exits the app
+- Starts unlocked; hover to drag or lock, and restores the last window position
 """
 
 import os
@@ -12,6 +13,7 @@ import json
 import ctypes
 from ctypes import wintypes
 import threading
+import tempfile
 import numpy as np
 import pygame
 import pyaudiowpatch as pyaudio
@@ -32,7 +34,8 @@ def _config_path():
 def _load_config():
     defaults = {
         "orientation":    "right",
-        "click_through":  True,
+        "click_through":  False,
+        "window_position": None,
         "window_opacity": 200,
         "long_axis":      900,
         "short_axis":     220,
@@ -57,7 +60,10 @@ def _load_config():
     try:
         with open(_config_path(), "r", encoding="utf-8") as f:
             user = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (OSError, ValueError):
+        return defaults
+
+    if not isinstance(user, dict):
         return defaults
 
     merged = dict(defaults)
@@ -68,31 +74,39 @@ def _load_config():
             merged[k] = sub
         else:
             merged[k] = v
+    # Locking is session-only. Older configs may still contain True.
+    merged["click_through"] = False
     return merged
 
 
-def _save_click_through(enabled):
-    """Persist the tray toggle without changing other user settings."""
+def _save_window_position(position):
+    """Atomically remember coordinates while preserving unrelated settings."""
     path = _config_path()
+    temp_path = None
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            user = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        user = {}
-
-    user["click_through"] = bool(enabled)
-    temp_path = path + ".tmp"
-    try:
-        with open(temp_path, "w", encoding="utf-8") as f:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                user = json.load(f)
+        except (FileNotFoundError, ValueError):
+            user = {}
+        if not isinstance(user, dict):
+            user = {}
+        user.update(window_position=list(position), click_through=False)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=os.path.dirname(path),
+            prefix=".config-", suffix=".tmp", delete=False,
+        ) as f:
+            temp_path = f.name
             json.dump(user, f, ensure_ascii=False, indent=2)
             f.write("\n")
         os.replace(temp_path, path)
         return True
     except OSError:
-        try:
-            os.remove(temp_path)
-        except OSError:
-            pass
+        if temp_path is not None:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
         return False
 
 
@@ -124,6 +138,33 @@ _user32.SystemParametersInfoW.argtypes = [
     wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT,
 ]
 _user32.SystemParametersInfoW.restype = wintypes.BOOL
+_user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_user32.GetWindowRect.restype = wintypes.BOOL
+_user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+_user32.GetCursorPos.restype = wintypes.BOOL
+_user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+_user32.ScreenToClient.restype = wintypes.BOOL
+_user32.ReleaseCapture.argtypes = []
+_user32.ReleaseCapture.restype = wintypes.BOOL
+_user32.SetCapture.argtypes = [wintypes.HWND]
+_user32.SetCapture.restype = wintypes.HWND
+_user32.GetCapture.argtypes = []
+_user32.GetCapture.restype = wintypes.HWND
+_user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+_user32.GetAsyncKeyState.restype = ctypes.c_short
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD),
+    ]
+
+
+_user32.MonitorFromRect.argtypes = [ctypes.POINTER(wintypes.RECT), wintypes.DWORD]
+_user32.MonitorFromRect.restype = wintypes.HANDLE
+_user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+_user32.GetMonitorInfoW.restype = wintypes.BOOL
 
 
 # ---------- config (all values come from config.json with defaults) ----------
@@ -134,7 +175,6 @@ F_LOW, F_HIGH  = _CFG["freq_range"]
 # Orientation — which screen edge to dock to. Bars grow AWAY from that edge.
 #   "bottom" | "top" | "right" | "left"
 ORIENTATION    = _CFG["orientation"]
-CLICK_THROUGH  = bool(_CFG["click_through"])
 
 # Logical dimensions, as if oriented at the bottom (bars stand up from a baseline).
 # For "right" / "left" the actual window swaps these (becomes tall and narrow).
@@ -233,6 +273,21 @@ def screen_work_area():
 
 
 def initial_position():
+    saved = _CFG.get("window_position")
+    if (isinstance(saved, (list, tuple)) and len(saved) == 2
+            and all(type(n) is int and abs(n) < 1000000 for n in saved)):
+        # Keep secondary-monitor coordinates (including negative values), but
+        # recover onto the nearest work area if a monitor was disconnected.
+        rect = wintypes.RECT(saved[0], saved[1], saved[0] + WIDTH, saved[1] + HEIGHT)
+        monitor = _user32.MonitorFromRect(ctypes.byref(rect), 2)
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if _user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            work = info.rcWork
+            return (
+                max(work.left, min(saved[0], work.right - WIDTH)),
+                max(work.top, min(saved[1], work.bottom - HEIGHT)),
+            )
     left, top, right, bottom = screen_work_area()
     aw, ah = right - left, bottom - top
     if ORIENTATION == "bottom":
@@ -289,14 +344,154 @@ def reassert_topmost(hwnd):
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
 
-def start_window_drag():
-    """Let Windows handle dragging like a title bar (smooth, snaps to edges)."""
-    user32 = ctypes.windll.user32
-    hwnd = pygame.display.get_wm_info()["window"]
-    WM_NCLBUTTONDOWN = 0x00A1
-    HTCAPTION = 2
-    user32.ReleaseCapture()
-    user32.SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)
+def window_position(hwnd):
+    rect = wintypes.RECT()
+    if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
+    return rect.left, rect.top
+
+
+def cursor_in_window(hwnd):
+    # Color-keyed empty pixels do not receive SDL mouse events. Poll the
+    # desktop cursor so even a silent/empty spectrum can reveal its controls.
+    point = wintypes.POINT()
+    if (_user32.GetCursorPos(ctypes.byref(point))
+            and _user32.ScreenToClient(hwnd, ctypes.byref(point))):
+        return point.x, point.y
+    return -1, -1
+
+
+def desktop_cursor():
+    point = wintypes.POINT()
+    if _user32.GetCursorPos(ctypes.byref(point)):
+        return point.x, point.y
+    return None
+
+
+class WindowControls:
+    """The hover frame and tray share one session-only lock state."""
+
+    def __init__(self, hwnd, tray):
+        self.hwnd = hwnd
+        self.tray = tray
+        self.click_through = False
+        self.hovered = False
+        self.lock_pressed = False
+        self.drag_offset = None
+        self.bounds = pygame.Rect(0, 0, WIDTH, HEIGHT)
+        self.lock_button = pygame.Rect(WIDTH - 94, 8, 86, 32)
+        self.font = pygame.font.SysFont("Microsoft YaHei,SimHei,Segoe UI", 15)
+        self.mouse = (-1, -1)
+        self.last_saved_position = _CFG.get("window_position")
+        self._opacity = WINDOW_OPACITY
+
+    def remember_position(self):
+        position = window_position(self.hwnd)
+        if position is not None and list(position) != self.last_saved_position:
+            if _save_window_position(position):
+                self.last_saved_position = list(position)
+            else:
+                self.tray.icon.notify("无法保存位置，请检查 config.json 所在目录的写入权限。")
+
+    def set_locked(self, locked):
+        if self.drag_offset is not None:
+            self.end_drag()
+        self.click_through = bool(locked)
+        self.lock_pressed = False
+        set_window_click_through(self.hwnd, self.click_through)
+        self.tray.set_click_through(self.click_through)
+        if locked:
+            self.remember_position()
+        self.update_hover()
+
+    def begin_drag(self):
+        cursor = desktop_cursor()
+        position = window_position(self.hwnd)
+        if cursor is not None and position is not None:
+            self.drag_offset = (cursor[0] - position[0], cursor[1] - position[1])
+            _user32.SetCapture(self.hwnd)
+
+    def _move_with_cursor(self):
+        cursor = desktop_cursor()
+        if cursor is not None:
+            x = cursor[0] - self.drag_offset[0]
+            y = cursor[1] - self.drag_offset[1]
+            _user32.SetWindowPos(
+                self.hwnd, HWND_TOPMOST, x, y, 0, 0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+
+    def end_drag(self):
+        if self.drag_offset is None:
+            return
+        if _user32.GetCapture() == self.hwnd:
+            self._move_with_cursor()
+            _user32.ReleaseCapture()
+        self.drag_offset = None
+        self.remember_position()
+
+    def update_drag(self):
+        if self.drag_offset is None:
+            return
+        if (_user32.GetCapture() != self.hwnd
+                or not _user32.GetAsyncKeyState(0x01) & 0x8000):
+            # Also finish when the mouse is released outside the window or
+            # another application takes capture; never leave dragging stuck.
+            self.end_drag()
+        else:
+            self._move_with_cursor()
+
+    def update_hover(self):
+        self.mouse = cursor_in_window(self.hwnd)
+        self.hovered = not self.click_through and self.bounds.collidepoint(self.mouse)
+        # Keep the controls legible even with a very faint spectrum config.
+        opacity = max(WINDOW_OPACITY, 210) if self.hovered else WINDOW_OPACITY
+        if opacity != self._opacity:
+            r, g, b = BG_COLORKEY
+            _user32.SetLayeredWindowAttributes(
+                self.hwnd, r | (g << 8) | (b << 16), opacity,
+                LWA_COLORKEY | LWA_ALPHA,
+            )
+            self._opacity = opacity
+
+    def handle_mouse(self, event):
+        if self.click_through:
+            return
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if self.lock_button.collidepoint(event.pos):
+                self.lock_pressed = True
+            else:
+                self.begin_drag()
+        elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+            if self.drag_offset is not None:
+                self.end_drag()
+                return
+            should_lock = self.lock_pressed and self.lock_button.collidepoint(event.pos)
+            self.lock_pressed = False
+            if should_lock:
+                # Switch only on release to avoid passing half a click through.
+                self.set_locked(True)
+
+    @property
+    def background(self):
+        tint = (34, 40, 50)
+        return (tint if tint != BG_COLORKEY else (35, 41, 51)) if self.hovered else BG_COLORKEY
+
+    def draw(self, screen):
+        if not self.hovered:
+            return
+        pygame.draw.rect(screen, (224, 234, 245), self.bounds, width=2)
+        button = self.lock_button
+        over_button = button.collidepoint(self.mouse)
+        fill = (255, 255, 255) if over_button else (220, 232, 245)
+        pygame.draw.rect(screen, fill, button, border_radius=5)
+        ink = (40, 51, 66)
+        # Native vector padlock keeps the icon sharp without extra assets.
+        x, y = button.x + 12, button.y + 8
+        pygame.draw.rect(screen, ink, (x + 3, y, 10, 12), width=2, border_radius=5)
+        pygame.draw.rect(screen, ink, (x, y + 7, 16, 12), border_radius=2)
+        label = self.font.render("锁定", True, ink)
+        screen.blit(label, label.get_rect(center=(button.x + 56, button.centery)))
 
 
 # ---------- system tray ----------
@@ -390,17 +585,28 @@ def lerp_color(a, b, t):
 # ---------- main loop ----------
 def main():
     cap = LoopbackCapture()
-    cap.start()
+    tray = None
+    try:
+        cap.start()
+        pygame.init()
+        pygame.display.set_caption("Audio Visualizer")
+        screen = pygame.display.set_mode((WIDTH, HEIGHT), pygame.NOFRAME)
+        hwnd = apply_window_styles(BG_COLORKEY, WINDOW_OPACITY, False)
+        toggle_event_type = pygame.event.custom_type()
+        tray = TrayController(toggle_event_type, False)
+        tray.start()
+        _run_loop(cap, screen, hwnd, tray, toggle_event_type)
+    finally:
+        if tray is not None:
+            tray.stop()
+        cap.stop()
+        pygame.quit()
+
+
+def _run_loop(cap, screen, hwnd, tray, toggle_event_type):
     bin_idx = make_bin_indices(cap.rate)
     window_fn = np.hanning(FFT_SIZE).astype(np.float32)
-
-    pygame.init()
-    pygame.display.set_caption("Audio Visualizer")
-    screen = pygame.display.set_mode((WIDTH, HEIGHT), pygame.NOFRAME)
-    hwnd = apply_window_styles(BG_COLORKEY, WINDOW_OPACITY, CLICK_THROUGH)
-    toggle_event_type = pygame.event.custom_type()
-    tray = TrayController(toggle_event_type, CLICK_THROUGH)
-    tray.start()
+    controls = WindowControls(hwnd, tray)
     clock = pygame.time.Clock()
 
     bar_vals  = np.zeros(NUM_BARS, dtype=np.float32)
@@ -412,22 +618,22 @@ def main():
     bar_w = (LONG_AXIS - BAR_GAP * (NUM_BARS + 1)) / NUM_BARS
     rotate_deg = {"bottom": 0, "right": 90, "top": 180, "left": 270}[ORIENTATION]
 
-    click_through = CLICK_THROUGH
     running = True
     while running:
+        controls.update_drag()
+        controls.update_hover()
         for e in pygame.event.get():
             if e.type == pygame.QUIT:
                 running = False
             elif e.type == toggle_event_type:
-                click_through = not click_through
-                set_window_click_through(hwnd, click_through)
-                tray.set_click_through(click_through)
-                _save_click_through(click_through)
+                controls.set_locked(not controls.click_through)
             elif e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE:
                 running = False
-            elif (not click_through and
-                  e.type == pygame.MOUSEBUTTONDOWN and e.button == 1):
-                start_window_drag()
+            elif e.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP):
+                controls.handle_mouse(e)
+        if not running:
+            break
+        controls.update_hover()
 
         # FFT
         samples = cap.snapshot()
@@ -454,7 +660,7 @@ def main():
         peak_vals = np.maximum(peak_vals * PEAK_DECAY, bar_vals)
 
         # draw onto the logical canvas (bottom-oriented), then rotate to fit
-        canvas.fill(BG_COLORKEY)
+        canvas.fill(controls.background)
         usable_h = SHORT_AXIS - 8
         for i in range(NUM_BARS):
             x = int(BAR_GAP + i * (bar_w + BAR_GAP))
@@ -467,12 +673,14 @@ def main():
             if ph > 3:
                 pygame.draw.rect(canvas, PEAK_COLOR, (x, SHORT_AXIS - ph - 2, w, 2))
 
-        screen.fill(BG_COLORKEY)
+        screen.fill(controls.background)
         if rotate_deg == 0:
             screen.blit(canvas, (0, 0))
         else:
             screen.blit(pygame.transform.rotate(canvas, rotate_deg), (0, 0))
 
+        # Controls stay upright for all four spectrum orientations.
+        controls.draw(screen)
         pygame.display.flip()
         clock.tick(60)
 
@@ -480,9 +688,8 @@ def main():
         # apps quietly resetting Z-order on focus changes, alt-tab, etc.
         reassert_topmost(hwnd)
 
-    tray.stop()
-    cap.stop()
-    pygame.quit()
+    controls.end_drag()
+    controls.remember_position()
 
 
 if __name__ == "__main__":
